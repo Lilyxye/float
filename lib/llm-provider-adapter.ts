@@ -561,6 +561,35 @@ function shouldEchoReasoningContent(config: ApiConfig): boolean {
         || model.includes("deepseek-r1");
 }
 
+// 把任意会话标识确定性地映射成 UUID 形状（同一会话永远同一个值）。
+function sessionIdToUuid(sessionId: string): string {
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(sessionId)) {
+        return sessionId.toLowerCase();
+    }
+    const hex = hashToHex(sessionId, 32);
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-a${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+}
+
+function sessionIdToDeviceId(sessionId: string): string {
+    return hashToHex(`device:${sessionId}`, 64);
+}
+
+function hashToHex(seed: string, length: number): string {
+    let out = "";
+    let state = 0x811c9dc5;
+    for (let i = 0; i < seed.length; i++) {
+        state ^= seed.charCodeAt(i);
+        state = Math.imul(state, 0x01000193) >>> 0;
+    }
+    while (out.length < length) {
+        state ^= state << 13; state >>>= 0;
+        state ^= state >> 17;
+        state ^= state << 5; state >>>= 0;
+        out += state.toString(16).padStart(8, "0");
+    }
+    return out.slice(0, length);
+}
+
 function buildAnthropicRequest(
     config: ApiConfig,
     preset: PresetConfig | null,
@@ -595,9 +624,19 @@ function buildAnthropicRequest(
     if (options.stream) body.stream = true;
     // 稳定会话标识：没有它时中转站只能按「system+首条消息」哈希选账号，
     // 短期记忆滑动后首条消息每轮都变，账号跟着轮换，缓存永远在别的账号上。
+    // 格式对齐 Claude Code：sub2api 系中转站从 metadata.user_id 的 JSON 里
+    // 解析 session_id 做粘性路由，普通字符串格式它可能不认。
     const headers = buildRequestHeaders(config, baseUrl);
     if (options.sessionId) {
-        body.metadata = { user_id: options.sessionId };
+        const sessionUuid = sessionIdToUuid(options.sessionId);
+        body.metadata = {
+            user_id: JSON.stringify({
+                device_id: sessionIdToDeviceId(options.sessionId),
+                account_uuid: "",
+                session_id: sessionUuid,
+            }),
+        };
+        headers["X-Claude-Code-Session-Id"] = sessionUuid;
         headers["session_id"] = options.sessionId;
         headers["X-Session-Id"] = options.sessionId;
     }
