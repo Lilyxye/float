@@ -909,6 +909,35 @@ export function filterTimelineByAllowedSources(
 }
 
 /**
+ * 缓存友好的分块截断：不要每轮都把最旧的一两条挤出去（abcd -> bcde），
+ * 那样请求前缀每轮都变，Claude prompt cache 永远命中不了，还要多付
+ * 1.25 倍的缓存创建价。改为按整块（约 1 万 token）丢弃：块与块之间
+ * 起点不动、历史只往后追加，前缀逐字不变即可命中缓存；攒够一块才
+ * 一次性丢掉，那一轮未命中，之后重新命中。代价是短期记忆实际用量
+ * 在 budget-chunk ~ budget 之间浮动，而不是恒等于 budget。
+ */
+const SHORT_TERM_TRUNCATION_CHUNK_TOKENS = 10_000;
+
+function chunkedTruncationStartIndex(poolTokens: number[], budget: number): number {
+    if (budget <= 0) return 0;
+    const total = poolTokens.reduce((sum, tokens) => sum + tokens, 0);
+    const excess = total - budget;
+    if (excess <= 0) return 0;
+    const chunk = Math.min(
+        SHORT_TERM_TRUNCATION_CHUNK_TOKENS,
+        Math.max(1_000, Math.floor(budget / 4)),
+    );
+    const targetDrop = Math.ceil(excess / chunk) * chunk;
+    let dropped = 0;
+    let startIdx = 0;
+    while (startIdx < poolTokens.length && dropped < targetDrop) {
+        dropped += poolTokens[startIdx];
+        startIdx++;
+    }
+    return startIdx;
+}
+
+/**
  * Unified interface for all modules to get short-term memory context.
  *
  * Returns `RecentBlock[]` + `truncatedHistory`.
@@ -1103,15 +1132,8 @@ export function prepareShortTermContext(
 
     pool.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
 
-    // Truncate from oldest until within budget
-    let total = pool.reduce((sum, p) => sum + p.tokens, 0);
-    let startIdx = 0;
-    if (budget > 0) {
-        while (total > budget && startIdx < pool.length) {
-            total -= pool[startIdx].tokens;
-            startIdx++;
-        }
-    }
+    // 分块截断（见 chunkedTruncationStartIndex）：起点整块移动，保住 prompt cache 前缀
+    const startIdx = chunkedTruncationStartIndex(pool.map(p => p.tokens), budget);
 
     // Determine survivors
     const survivingEntryIds = new Set<string>();
@@ -1346,14 +1368,7 @@ export function prepareGroupShortTermContext(
 
     pool.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
 
-    let total = pool.reduce((sum, item) => sum + item.tokens, 0);
-    let startIdx = 0;
-    if (budget > 0) {
-        while (total > budget && startIdx < pool.length) {
-            total -= pool[startIdx].tokens;
-            startIdx++;
-        }
-    }
+    const startIdx = chunkedTruncationStartIndex(pool.map(item => item.tokens), budget);
 
     const survivingMsgIndices = new Set<number>();
     for (let i = startIdx; i < pool.length; i++) {
