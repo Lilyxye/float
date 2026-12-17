@@ -70,6 +70,8 @@ export type LlmToolCallDelta = {
 type ProviderRequestOptions = {
     stream?: boolean;
     tools?: LlmToolDefinition[];
+    /** 稳定的会话标识：中转站靠它把同一会话粘到同一上游账号，prompt cache 才有机会命中 */
+    sessionId?: string;
     /** 单次最大输出 token：按调用覆盖预设值（工坊输出护栏用）。不填则沿用预设/各家默认 */
     maxTokens?: number;
 };
@@ -591,6 +593,14 @@ function buildAnthropicRequest(
     if (enabled.has("top_k")) body.top_k = preset?.top_k ?? 0;
     if (system) body.system = [{ type: "text", text: system, cache_control: { type: "ephemeral" } }];
     if (options.stream) body.stream = true;
+    // 稳定会话标识：没有它时中转站只能按「system+首条消息」哈希选账号，
+    // 短期记忆滑动后首条消息每轮都变，账号跟着轮换，缓存永远在别的账号上。
+    const headers = buildRequestHeaders(config, baseUrl);
+    if (options.sessionId) {
+        body.metadata = { user_id: options.sessionId };
+        headers["session_id"] = options.sessionId;
+        headers["X-Session-Id"] = options.sessionId;
+    }
     if (options.tools?.length) {
         body.tools = options.tools.map((tool) => ({
             name: tool.name,
@@ -600,7 +610,7 @@ function buildAnthropicRequest(
     }
     return {
         url: `${baseUrl.replace(/\/$/, "")}/messages`,
-        headers: buildRequestHeaders(config, baseUrl),
+        headers,
         body,
         providerKind: "anthropic",
         messagesForLog: messages.map(messageForLog),
